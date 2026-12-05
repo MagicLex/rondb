@@ -16,7 +16,7 @@
 
 -- Sed keywords PROJECT_NAME, PROJECT_NUMBER
 INSERT INTO
-    `project`
+    `project` (`id`, `projectname`, `username`, `created`, `description`, `payment_type`, `last_quota_update`, `kafka_max_num_topics`, `topic_name`, `creation_status`, `online_feature_store_available`)
 VALUES
     (
         PROJECT_NUMBER, 'PROJECT_NAME', 'macho@hopsworks.ai', '2022-05-30 14:17:22', 'Some desc', 'NOLIMIT', '2022-05-30 14:17:38', 100, 'SomeDockerImage', 1, 0

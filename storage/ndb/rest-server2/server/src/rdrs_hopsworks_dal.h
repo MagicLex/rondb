@@ -48,9 +48,9 @@ typedef struct HopsworksProjectTeam {
   char team_role[PROJECT_TEAM_TEAM_ROLE_SIZE];
 } HopsworksProjectTeam;
 
-// project_team table
+// project table: the name of the project's database
 typedef struct HopsworksProject {
-  char projectname[PROJECT_PROJECTNAME_SIZE];
+  char db_name[PROJECT_PROJECTNAME_SIZE];
 } HopsworksProject;
 
 /**

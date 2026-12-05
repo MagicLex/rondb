@@ -29,6 +29,7 @@
 #include <NdbMutex.h>
 #include <my_time.h>
 
+#include <algorithm>
 #include <functional>
 #include <gtest/gtest.h>
 #include <iostream>
@@ -505,6 +506,61 @@ static bool ndb_insert_shared_feature_store(int id,
   ndb->closeTransaction(tx);
   rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
   return true;
+}
+
+// Set hopsworks.project.backing_name of one project via NDB API; nullptr
+// writes NULL (no backing name). The column is VARCHAR(100) latin1: one
+// length byte, then the bytes.
+static bool ndb_set_project_backing_name(int project_id, const char *name) {
+  Ndb *ndb = nullptr;
+  RS_Status rs = rdrsRonDBConnectionPool->GetMetadataNdbObject(&ndb);
+  if (rs.http_code != SUCCESS) {
+    std::cerr << "Failed to get NDB object" << std::endl;
+    return false;
+  }
+  if (ndb->setDatabaseName(HOPSWORKS) != 0) {
+    rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
+    return false;
+  }
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(PROJECT);
+  if (tab == nullptr || tab->getColumn("backing_name") == nullptr) {
+    std::cerr << "hopsworks.project has no backing_name column" << std::endl;
+    rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
+    return false;
+  }
+  char value[1 + 100];
+  if (name != nullptr) {
+    size_t len = strlen(name);
+    if (len > 100) {
+      rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
+      return false;
+    }
+    value[0] = (char)len;
+    memcpy(value + 1, name, len);
+  }
+  NdbTransaction *tx = ndb->startTransaction();
+  if (tx == nullptr) {
+    rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
+    return false;
+  }
+  NdbOperation *op = tx->getNdbOperation(tab);
+  if (op == nullptr || op->updateTuple() != 0 ||
+      op->equal("id", project_id) != 0 ||
+      op->setValue("backing_name", name != nullptr ? value : nullptr) != 0 ||
+      tx->execute(NdbTransaction::Commit) != 0) {
+    std::cerr << "NDB backing_name update failed: " << tx->getNdbError().code
+              << " " << tx->getNdbError().message << std::endl;
+    ndb->closeTransaction(tx);
+    rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
+    return false;
+  }
+  ndb->closeTransaction(tx);
+  rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb, &rs);
+  return true;
+}
+
+static bool contains(const std::vector<std::string> &names, const std::string &name) {
+  return std::find(names.begin(), names.end(), name) != names.end();
 }
 
 // Delete a row from hopsworks.shared_feature_store by primary key (id)
@@ -1820,6 +1876,72 @@ TEST_F(APIKeyTest, TestSharedFeatureStoreAccess) {
       << "Failed to cleanup foreign-project share row";
 
   stop_api_key_cache();
+}
+
+// A project's backing name (Hopsworks schema V119_14) is the name of its
+// database: a member is granted it and never the display name beside it,
+// since the display name can be another project's database. A NULL backing
+// name keeps the display name.
+TEST_F(APIKeyTest, TestBackingNameGrant) {
+  const int restricted_project_id = 100000;  // usera_project, userj restricted
+  const int restricted_uid = 100009;         // userj
+  const int key_uid = 10000;                 // macho, member of 999/demo0 only
+  const std::string home_backing = "1hable384home";
+  const std::string restricted_backing = "1hable384usera";
+  ASSERT_TRUE(ndb_set_project_backing_name(HOME_PROJECT_ID, nullptr));
+  ASSERT_TRUE(ndb_set_project_backing_name(restricted_project_id, nullptr));
+
+  // NULL backing name: the display name is granted
+  HopsworksUserGrants grants;
+  RS_Status status = find_user_databases(key_uid, &grants);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  EXPECT_TRUE(contains(grants.full_dbs, "demo0"));
+
+  // Backing name set: it is granted, the display name is not
+  ASSERT_TRUE(ndb_set_project_backing_name(HOME_PROJECT_ID, home_backing.c_str()));
+  grants = HopsworksUserGrants();
+  status = find_user_databases(key_uid, &grants);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  EXPECT_TRUE(contains(grants.full_dbs, home_backing));
+  EXPECT_FALSE(contains(grants.full_dbs, "demo0"));
+  EXPECT_FALSE(contains(grants.visible_dbs, "demo0"));
+
+  // Another project whose backing name is this project's display name: the
+  // member of 999 gets neither that database nor its own display name
+  ASSERT_TRUE(ndb_set_project_backing_name(restricted_project_id, "demo0"));
+  grants = HopsworksUserGrants();
+  status = find_user_databases(key_uid, &grants);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  EXPECT_FALSE(contains(grants.full_dbs, "demo0"));
+  EXPECT_FALSE(contains(grants.visible_dbs, "demo0"));
+
+  // Restricted member: only the backing name is visible
+  ASSERT_TRUE(ndb_set_project_backing_name(restricted_project_id, restricted_backing.c_str()));
+  grants = HopsworksUserGrants();
+  status = find_user_databases(restricted_uid, &grants);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  EXPECT_TRUE(contains(grants.visible_dbs, restricted_backing));
+  EXPECT_FALSE(contains(grants.visible_dbs, "usera_project"));
+  EXPECT_FALSE(contains(grants.full_dbs, restricted_backing));
+
+  // Through the api key cache: the backing name answers 200, the display name 401
+  apiKeyCachePtr = start_api_key_cache();
+  status = apiKeyCachePtr->validate_api_key(HOPSWORKS_TEST_API_KEY, {home_backing});
+  EXPECT_EQ(status.http_code, static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK))
+      << "Backing name should be accessible: " << status.message;
+  status = apiKeyCachePtr->validate_api_key(HOPSWORKS_TEST_API_KEY, {"demo0"});
+  EXPECT_EQ(status.http_code, HTTP_CODE::AUTH_ERROR)
+      << "Display name must be rejected once a backing name exists";
+  stop_api_key_cache();
+
+  // Back to NULL: the display name is granted again
+  ASSERT_TRUE(ndb_set_project_backing_name(HOME_PROJECT_ID, nullptr));
+  ASSERT_TRUE(ndb_set_project_backing_name(restricted_project_id, nullptr));
+  grants = HopsworksUserGrants();
+  status = find_user_databases(key_uid, &grants);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  EXPECT_TRUE(contains(grants.full_dbs, "demo0"));
+  EXPECT_FALSE(contains(grants.full_dbs, home_backing));
 }
 
 // Fine-grained sharing (RONDB-1088): shared_feature_group / shared_feature

@@ -790,6 +790,27 @@ RS_Status find_projects_int(
   }
   assert(PROJECT_PROJECTNAME_SIZE ==
          (Uint32)table_dict->getColumn("projectname")->getSizeInBytes());
+  /*
+   * project.backing_name (Hopsworks schema V119_14) names the project's
+   * database once a project has one; the display name may then belong to
+   * another project's database, so it is never granted beside it. On an older
+   * schema the column is absent (getColumn() returns nullptr) and a NULL value
+   * means no backing name: both keep projectname.
+   */
+  NdbRecAttr *backing_name = nullptr;
+  const NdbDictionary::Column *backing_col = table_dict->getColumn("backing_name");
+  if (backing_col != nullptr) {
+    if (unlikely(PROJECT_PROJECTNAME_SIZE != (Uint32)backing_col->getSizeInBytes())) {
+      ndb_object->closeTransaction(tx);
+      return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+    }
+    backing_name = scanOp->getValue("backing_name");
+    if (unlikely(backing_name == nullptr)) {
+      err = scanOp->getNdbError();
+      ndb_object->closeTransaction(tx);
+      return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+    }
+  }
 
   if (unlikely(tx->execute(NdbTransaction::NoCommit) != 0)) {
     err = tx->getNdbError();
@@ -800,24 +821,26 @@ RS_Status find_projects_int(
   while ((check = scanOp->nextResult(true)) == 0) {
     do {
       HopsworksProject project;
-      Uint32 projectname_attr_bytes;
-      const char *projectname_data_start = nullptr;
-      if (unlikely(GetByteArray(projectname,
-                                &projectname_data_start,
-                                &projectname_attr_bytes) != 0)) {
+      NdbRecAttr *db_name =
+        (backing_name != nullptr && backing_name->isNULL() == 0) ? backing_name : projectname;
+      Uint32 db_name_attr_bytes;
+      const char *db_name_data_start = nullptr;
+      if (unlikely(GetByteArray(db_name,
+                                &db_name_data_start,
+                                &db_name_attr_bytes) != 0)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
 
-      if (unlikely(sizeof(project.projectname) < projectname_attr_bytes)) {
+      if (unlikely(sizeof(project.db_name) <= db_name_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
 
-      memcpy(project.projectname,
-             projectname_data_start,
-             projectname_attr_bytes);
-      project.projectname[projectname_attr_bytes] = '\0';
+      memcpy(project.db_name,
+             db_name_data_start,
+             db_name_attr_bytes);
+      project.db_name[db_name_attr_bytes] = '\0';
       project_vec->push_back(project);
 
     } while ((check = scanOp->nextResult(false)) == 0);
@@ -1014,12 +1037,12 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  if (unlikely(sizeof(store_db->projectname) < name_attr_bytes)) {
+  if (unlikely(sizeof(store_db->db_name) <= name_attr_bytes)) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
   }
-  memcpy(store_db->projectname, name_data_start, name_attr_bytes);
-  store_db->projectname[name_attr_bytes] = '\0';
+  memcpy(store_db->db_name, name_data_start, name_attr_bytes);
+  store_db->db_name[name_attr_bytes] = '\0';
   *found = true;
   ndb_object->closeTransaction(tx);
   return RS_OK;
@@ -1046,7 +1069,7 @@ static RS_Status append_store_names_int(
       return status;
     }
     if (found) {
-      db_names->push_back(store_db.projectname);
+      db_names->push_back(store_db.db_name);
     }
   }
   return RS_OK;
@@ -1585,7 +1608,7 @@ static RS_Status find_fine_grained_grants_int(
           return st;
         }
         fs_it = fs_names.emplace(fs_id,
-                                 fs_found ? store_db.projectname : "").first;
+                                 fs_found ? store_db.db_name : "").first;
       }
       if (!fs_it->second.empty()) {
         std::string table_name =
@@ -1730,7 +1753,7 @@ RS_Status find_user_databases_int(
       return status;
     }
     for (const HopsworksProject &project : project_vec) {
-      grants->full_dbs.push_back(project.projectname);
+      grants->full_dbs.push_back(project.db_name);
     }
   }
   if (!restricted_vec.empty()) {
@@ -1740,7 +1763,7 @@ RS_Status find_user_databases_int(
       return status;
     }
     for (const HopsworksProject &project : project_vec) {
-      grants->visible_dbs.push_back(project.projectname);
+      grants->visible_dbs.push_back(project.db_name);
     }
   }
   std::vector<int> shared_store_ids;

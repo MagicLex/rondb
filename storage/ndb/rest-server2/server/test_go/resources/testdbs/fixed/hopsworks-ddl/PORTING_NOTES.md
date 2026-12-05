@@ -56,8 +56,10 @@ this directory (single source of truth, no duplicate tree).
   `dynamic/hopsworks_api_key.sql` (V73 adds `api_key.expiry`) and the
   `cache_event_test.go` fixture constants (V74 extends
   `training_dataset_join`, V40 extends `serving_key`) now use explicit column
-  lists. (`dynamic/hopsworks_add_project.sql` is unaffected — no migration
-  alters `project`/`project_team`.)
+  lists, as does `dynamic/hopsworks_add_project.sql` since V119_14 adds
+  `project.backing_name`.
+- **V119_14 (HABLE-179)** is a Hopsable fork migration, not in upstream
+  Hopsworks: only its two schema statements are ported, see the file.
 - Validation performed: full re-seed + green runs of the Go
   `feature_store`, `batchfeaturestore`, `pkread`, `batchpkread` suites and
   the C++ `api_key_test` (18) + `feature_store_test` (16) against a live
